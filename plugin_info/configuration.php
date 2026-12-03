@@ -25,7 +25,12 @@ if (!isConnect()) {
 <form class="form-inline center">
     <div class="form-group">
         <label for="apicle">{{Api cle}}</label>
-        <input type="password" autocomplete="off" style="width: 300px" class="configKey form-control" id="apicle" data-l1key="apicle"/>
+        <div class="input-group" style="width: 340px; display: inline-table">
+            <input type="text" autocomplete="off" class="inputPassword configKey form-control" id="apicle" data-l1key="apicle"/>
+            <span class="input-group-btn">
+                <a class="btn btn-default form-control bt_showPass roundedRight"><i class="fas fa-eye"></i></a>
+            </span>
+        </div>
     </div>
 </form>
 
