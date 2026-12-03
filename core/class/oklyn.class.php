@@ -24,6 +24,9 @@ class oklyn extends eqLogic {
     /* *************************Attributs****************************** */
     public static $_widgetPossibility = ['custom' => true, 'custom::layout' => false];
 
+    /** La clé API est chiffrée dans la base Jeedom. */
+    public static $_encryptConfigKey = ['apicle'];
+
     protected const PACKOKLYN = [
         'AUCUN' => 'aucun',
         'PHSEUL' => 'phseul',
@@ -31,57 +34,152 @@ class oklyn extends eqLogic {
         'PHREDOXSALT' => 'phredoxsalt'
     ];
 
+    /** États calculés par Oklyn pour le pH, le redox et le sel. */
+    const STATES = ['normal' => 'Normal', 'warning' => 'Attention', 'danger' => 'Danger'];
+
     /* ***********************Methode static*************************** */
-    /**
-     * @throws Exception
-     */
+
+    public static function api(): oklynApi
+    {
+        return new oklynApi(config::byKey('apicle', 'oklyn'), (string) config::byKey('apiurl', 'oklyn', ''));
+    }
+
+    /** Chaque minute : pompe et auxiliaires configurés (2 à 3 appels). */
     public static function cron(): void
     {
-        foreach (oklyn::byType('oklyn') as $eqLogic) {
-            if ($eqLogic->getIsEnable() == 1) {
-                $api = new oklynApi(config::byKey('apicle','oklyn'));
-
-                $eqLogic->checkAndUpdateCmd('pompe', $api->getPompe('pump'));
-                $eqLogic->checkAndUpdateCmd('pompestatus', $api->getPompe('status'));
-                $eqLogic->checkAndUpdateCmd('aux', $api->getAux('aux','aux'));
-                $eqLogic->checkAndUpdateCmd('auxsecond', $api->getAux('aux2','aux'));
-
-                $eqLogic->refreshWidget();
-            }
+        foreach (eqLogic::byType('oklyn', true) as $eqLogic) {
+            $eqLogic->refreshOklyn(false);
         }
     }
 
+    /** Toutes les 30 minutes : mesures du pack, puis pompe et auxiliaires. */
     public static function cron30(): void
     {
-        foreach (oklyn::byType('oklyn') as $eqLogic) {
-            if ($eqLogic->getIsEnable() == 1) {
-                $eqLogic->updateOklyn();
-            }
+        foreach (eqLogic::byType('oklyn', true) as $eqLogic) {
+            $eqLogic->refreshOklyn(true);
         }
     }
 
     /* *********************Méthodes d'instance************************* */
 
+    public function hasMeasure(string $_type): bool
+    {
+        $pack = $this->getConfiguration('packoklyn');
+        switch ($_type) {
+            case 'ph':
+                return in_array($pack, [self::PACKOKLYN['PHSEUL'], self::PACKOKLYN['PHREDOX'], self::PACKOKLYN['PHREDOXSALT']], true);
+            case 'orp':
+                return in_array($pack, [self::PACKOKLYN['PHREDOX'], self::PACKOKLYN['PHREDOXSALT']], true);
+            case 'salt':
+                return $pack === self::PACKOKLYN['PHREDOXSALT'];
+        }
+        return true;
+    }
+
+    public function hasAux(string $_aux): bool
+    {
+        $value = $this->getConfiguration($_aux == 'aux2' ? 'auxiliairesecond' : 'auxiliaire');
+        return $value !== '' && $value !== 'aucun';
+    }
+
     /**
-     * @throws Exception
+     * Lit l'API ; en cas d'échec, « Connecté » passe à 0 et les dernières valeurs sont gardées.
+     * Retourne true si la lecture a réussi.
      */
+    public function refreshOklyn(bool $_measures = true): bool
+    {
+        try {
+            $api = self::api();
+            if ($_measures) {
+                $this->readMeasures($api);
+            }
+            $this->readPump($api);
+            foreach (['aux', 'aux2'] as $aux) {
+                if ($this->hasAux($aux)) {
+                    $this->readAux($api, $aux);
+                }
+            }
+        } catch (Throwable $e) {
+            if ($this->getCache('offline', 0) != 1) {
+                log::add('oklyn', 'warning', $this->getHumanName() . ' : ' . $e->getMessage());
+                $this->setCache('offline', 1);
+            }
+            $this->checkAndUpdateCmd('online', 0);
+            return false;
+        }
+        if ($this->getCache('offline', 0) == 1) {
+            log::add('oklyn', 'info', $this->getHumanName() . ' : ' . __('API Oklyn de nouveau joignable', __FILE__));
+            $this->setCache('offline', 0);
+        }
+        $this->checkAndUpdateCmd('online', 1);
+        return true;
+    }
+
+    /** Compatibilité : ancien nom de la lecture complète. */
     public function updateOklyn(): void
     {
-        $api = new oklynApi(config::byKey('apicle','oklyn'));
-        $airdate = new DateTime($api->getSonde('air','recorded'));
+        $this->refreshOklyn(true);
+    }
 
-        $this->checkAndUpdateCmd('air', $api->getSonde('air','value'));
-        $this->checkAndUpdateCmd('dateair', $airdate->format('d/m/Y \à H:i'));
-        $this->checkAndUpdateCmd('water', $api->getSonde('water','value'));
-        $this->checkAndUpdateCmd('ph', $api->getSonde('ph','value'));
-        $this->checkAndUpdateCmd('orp', $api->getSonde('orp','value'));
-        $this->checkAndUpdateCmd('salt', $api->getSonde('salt','value'));
-        $this->checkAndUpdateCmd('pompe', $api->getPompe('pump'));
-        $this->checkAndUpdateCmd('pompestatus', $api->getPompe('status'));
-        $this->checkAndUpdateCmd('aux', $api->getAux('aux','aux'));
-        $this->checkAndUpdateCmd('auxsecond', $api->getAux('aux2','aux'));
+    private function readMeasures(oklynApi $api): void
+    {
+        $air = $api->getData('air');
+        if (isset($air['value']) && is_numeric($air['value'])) {
+            $this->checkAndUpdateCmd('air', round((float) $air['value'], 1));
+        }
+        if (!empty($air['recorded'])) {
+            // L'API donne l'heure en UTC : affichage à l'heure de Jeedom
+            $date = new DateTime($air['recorded']);
+            $date->setTimezone(new DateTimeZone(date_default_timezone_get()));
+            $this->checkAndUpdateCmd('dateair', $date->format('d/m/Y \à H:i'));
+        }
+        $water = $api->getData('water');
+        if (isset($water['value']) && is_numeric($water['value'])) {
+            $this->checkAndUpdateCmd('water', round((float) $water['value'], 1));
+        }
+        foreach (['ph' => 2, 'orp' => 0, 'salt' => 1] as $type => $decimals) {
+            if (!$this->hasMeasure($type)) {
+                continue;
+            }
+            $data = $api->getData($type);
+            if (isset($data['value']) && is_numeric($data['value'])) {
+                $this->checkAndUpdateCmd($type, round((float) $data['value'], $decimals));
+            }
+            if (isset($data['status']) && isset(self::STATES[$data['status']])) {
+                $this->checkAndUpdateCmd($type . 'state', self::STATES[$data['status']]);
+            }
+        }
+    }
 
-        $this->refreshWidget();
+    private function readPump(oklynApi $api): void
+    {
+        $pump = $api->getPump();
+        if (isset($pump['pump']) && is_string($pump['pump'])) {
+            $this->checkAndUpdateCmd('pompe', $pump['pump']);
+        }
+        if (isset($pump['status']) && is_string($pump['status'])) {
+            $this->checkAndUpdateCmd('pompestatus', $pump['status']);
+        }
+    }
+
+    private function readAux(oklynApi $api, string $_aux): void
+    {
+        $aux = $api->getAux($_aux);
+        if (isset($aux['aux']) && is_string($aux['aux'])) {
+            $this->checkAndUpdateCmd($_aux == 'aux2' ? 'auxsecond' : 'aux', $aux['aux']);
+        }
+        // Nom donné dans l'application Oklyn, pour le widget
+        if (isset($aux['name']) && is_string($aux['name'])) {
+            $this->setCache($_aux . 'name', mb_substr($aux['name'], 0, 40));
+        }
+    }
+
+    /** Ordre à l'API, journalisé, puis relecture de la pompe et des auxiliaires. */
+    public function order(string $_label, callable $_send): void
+    {
+        log::add('oklyn', 'info', $this->getHumanName() . ' : ' . $_label);
+        $_send(self::api());
+        $this->refreshOklyn(false);
     }
 
     /**
@@ -89,9 +187,8 @@ class oklyn extends eqLogic {
      */
     public function preInsert(): void
     {
-        $apikey = config::byKey('apicle','oklyn');
-        if ($apikey == '') {
-            throw new Exception(__('Veulliez renseigner la clef d\'api dans Configuration', __FILE__));
+        if (config::byKey('apicle', 'oklyn') == '') {
+            throw new Exception(__('Veuillez renseigner la clé API dans la configuration du plugin', __FILE__));
         }
     }
 
@@ -101,16 +198,44 @@ class oklyn extends eqLogic {
     public function preUpdate(): void
     {
         if ($this->getConfiguration('packoklyn') == '') {
-            throw new Exception(__('Veuillez sélectionner le pack acheter chez Oklyn', __FILE__));
+            throw new Exception(__('Veuillez sélectionner le pack acheté chez Oklyn', __FILE__));
         }
-
         if ($this->getConfiguration('auxiliaire') == '') {
-            throw new Exception(__('Veuillez sélectionner si vous utiliser un auxilaire ou pas', __FILE__));
+            throw new Exception(__('Veuillez indiquer si vous utilisez un auxiliaire', __FILE__));
         }
-
         if ($this->getConfiguration('auxiliairesecond') == '') {
-            throw new Exception(__('Veuillez sélectionner si vous utiliser un auxilaire 2 ou pas', __FILE__));
+            throw new Exception(__('Veuillez indiquer si vous utilisez un auxiliaire 2', __FILE__));
         }
+    }
+
+    /** Crée une commande absente ; une commande existante garde son nom et ses réglages. */
+    private function ensureCmd(string $logicalId, string $name, string $type, string $subType, array $options = []): oklynCmd
+    {
+        $cmd = $this->getCmd(null, $logicalId);
+        if (is_object($cmd)) {
+            return $cmd;
+        }
+        $cmd = new oklynCmd();
+        $cmd->setName($name);
+        $cmd->setLogicalId($logicalId);
+        $cmd->setEqLogic_id($this->getId());
+        $cmd->setType($type);
+        $cmd->setSubType($subType);
+        $cmd->setGeneric_type($options['generic'] ?? ($type == 'info' ? 'GENERIC_INFO' : 'GENERIC_ACTION'));
+        if (isset($options['unit'])) {
+            $cmd->setUnite($options['unit']);
+        }
+        if (isset($options['history'])) {
+            $cmd->setIsHistorized($options['history']);
+        }
+        if (isset($options['visible'])) {
+            $cmd->setIsVisible($options['visible']);
+        }
+        if (isset($options['value'])) {
+            $cmd->setValue($options['value']->getId());
+        }
+        $cmd->save();
+        return $cmd;
     }
 
     /**
@@ -118,390 +243,107 @@ class oklyn extends eqLogic {
      */
     public function postSave(): void
     {
-        $air = $this->getCmd(null, 'air');
-        if (!is_object($air)) {
-            $air = new oklynCmd();
-        }
-        $air->setName(__('Air', __FILE__));
-        $air->setLogicalId('air');
-        $air->setEqLogic_id($this->getId());
-        $air->setGeneric_type('TEMPERATURE');
-        $air->setUnite('°C');
-        $air->setType('info');
-        $air->setSubType('numeric');
-        $air->setIsHistorized(1);
-        $air->save();
-
-        $dateair= $this->getCmd(null, 'dateair');
-        if (!is_object($dateair)) {
-            $dateair = new oklynCmd();
-        }
-        $dateair->setName(__('Date Air', __FILE__));
-        $dateair->setLogicalId('dateair');
-        $dateair->setEqLogic_id($this->getId());
-        $dateair->setType('info');
-        $dateair->setSubType('string');
-        $dateair->save();
-
-        $water= $this->getCmd(null, 'water');
-        if (!is_object($water)) {
-            $water = new oklynCmd();
-        }
-        $water->setName(__('Eau', __FILE__));
-        $water->setLogicalId('water');
-        $water->setEqLogic_id($this->getId());
-        $water->setGeneric_type('TEMPERATURE');
-        $water->setUnite('°C');
-        $water->setType('info');
-        $water->setSubType('numeric');
-        $water->setIsHistorized(1);
-        $water->save();
-
-        $confpackoklyn = $this->getConfiguration('packoklyn');
-        if ($confpackoklyn == self::PACKOKLYN['PHSEUL'] || $confpackoklyn == self::PACKOKLYN['PHREDOX'] || $confpackoklyn == self::PACKOKLYN['PHREDOXSALT']){
-            $ph = $this->getCmd(null, 'ph');
-            if (!is_object($ph)) {
-                $ph = new oklynCmd();
-
-            }
-            $ph->setName(__('Ph', __FILE__));
-            $ph->setLogicalId('ph');
-            $ph->setEqLogic_id($this->getId());
-            $ph->setGeneric_type('GENERIC_INFO');
-            $ph->setType('info');
-            $ph->setSubType('numeric');
-            $ph->setUnite('Ph');
-            $ph->setIsHistorized(1);
-            $ph->save();
-
-            if ($confpackoklyn == self::PACKOKLYN['PHREDOX'] || $confpackoklyn == self::PACKOKLYN['PHREDOXSALT']){
-                $orp= $this->getCmd(null, 'orp');
-                if (!is_object($orp)) {
-                    $orp = new oklynCmd();
-                }
-                $orp->setName(__('Orp', __FILE__));
-                $orp->setLogicalId('orp');
-                $orp->setEqLogic_id($this->getId());
-                $orp->setGeneric_type('GENERIC_INFO');
-                $orp->setUnite('mV');
-                $orp->setType('info');
-                $orp->setSubType('numeric');
-                $orp->setIsHistorized(1);
-                $orp->save();
-            }
-
-            if ($confpackoklyn == self::PACKOKLYN['PHREDOXSALT']){
-                $salt= $this->getCmd(null, 'salt');
-                if (!is_object($salt)) {
-                    $salt = new oklynCmd();
-                }
-                $salt->setName(__('Sel', __FILE__));
-                $salt->setLogicalId('salt');
-                $salt->setEqLogic_id($this->getId());
-                $salt->setGeneric_type('GENERIC_INFO');
-                $salt->setUnite('g/L');
-                $salt->setType('info');
-                $salt->setSubType('numeric');
-                $salt->setIsHistorized(1);
-                $salt->save();
+        $this->ensureCmd('online', 'Connecté', 'info', 'binary', ['history' => 1]);
+        $this->ensureCmd('air', 'Air', 'info', 'numeric', ['unit' => '°C', 'history' => 1, 'generic' => 'TEMPERATURE']);
+        $this->ensureCmd('dateair', 'Date Air', 'info', 'string');
+        $this->ensureCmd('water', 'Eau', 'info', 'numeric', ['unit' => '°C', 'history' => 1, 'generic' => 'TEMPERATURE']);
+        foreach (['ph' => ['Ph', 'pH'], 'orp' => ['Orp', 'mV'], 'salt' => ['Sel', 'g/L']] as $type => $def) {
+            if ($this->hasMeasure($type)) {
+                $this->ensureCmd($type, $def[0], 'info', 'numeric', ['unit' => $def[1], 'history' => 1]);
+                $this->ensureCmd($type . 'state', 'État ' . $def[0], 'info', 'string', ['history' => 1]);
             }
         }
-
-        $aux = $this->getCmd(null, 'aux');
-        if (!is_object($aux)) {
-            $aux = new oklynCmd();
+        $pump = $this->ensureCmd('pompe', 'Pompe', 'info', 'string');
+        $this->ensureCmd('pompestatus', 'Pompe status', 'info', 'string', ['history' => 1]);
+        $this->ensureCmd('pompeoff', 'Off', 'action', 'other', ['value' => $pump]);
+        $this->ensureCmd('pompeon', 'On', 'action', 'other', ['value' => $pump]);
+        $this->ensureCmd('pompeauto', 'Auto', 'action', 'other', ['value' => $pump]);
+        // Auxiliaires : commandes créées seulement s'ils sont utilisés
+        if ($this->hasAux('aux')) {
+            $aux = $this->ensureCmd('aux', 'Auxiliaire', 'info', 'string');
+            $this->ensureCmd('auxoff', 'Aux Off', 'action', 'other', ['value' => $aux]);
+            $this->ensureCmd('auxon', 'Aux On', 'action', 'other', ['value' => $aux]);
         }
-        $aux->setName(__('Auxiliaire', __FILE__));
-        $aux->setLogicalId('aux');
-        $aux->setEqLogic_id($this->getId());
-        $aux->setType('info');
-        $aux->setSubType('string');
-        $aux->setGeneric_type('GENERIC_INFO');
-        $aux->save();
-
-        $auxoff = $this->getCmd(null, 'auxoff');
-        if (!is_object($auxoff)) {
-            $auxoff = new oklynCmd();
+        if ($this->hasAux('aux2')) {
+            $aux2 = $this->ensureCmd('auxsecond', 'Auxiliaire 2', 'info', 'string');
+            $this->ensureCmd('auxsecondoff', 'Aux 2 Off', 'action', 'other', ['value' => $aux2]);
+            $this->ensureCmd('auxsecondon', 'Aux 2 On', 'action', 'other', ['value' => $aux2]);
         }
-        $auxoff->setName(__('Aux Off', __FILE__));
-        $auxoff->setLogicalId('auxoff');
-        $auxoff->setEqLogic_id($this->getId());
-        $auxoff->setGeneric_type('GENERIC_ACTION');
-        $auxoff->setType('action');
-        $auxoff->setSubType('other');
-        $auxoff->setValue($aux->getId());
-        $auxoff->save();
-
-        $auxon = $this->getCmd(null, 'auxon');
-        if (!is_object($auxon)) {
-            $auxon = new oklynCmd();
-        }
-        $auxon->setName(__('Aux On', __FILE__));
-        $auxon->setLogicalId('auxon');
-        $auxon->setEqLogic_id($this->getId());
-        $auxon->setGeneric_type('GENERIC_ACTION');
-        $auxon->setType('action');
-        $auxon->setSubType('other');
-        $auxon->setValue($aux->getId());
-        $auxon->save();
-
-        $auxsecond = $this->getCmd(null, 'auxsecond');
-        if (!is_object($auxsecond)) {
-            $auxsecond = new oklynCmd();
-        }
-        $auxsecond->setName(__('Auxiliaire 2', __FILE__));
-        $auxsecond->setLogicalId('auxsecond');
-        $auxsecond->setEqLogic_id($this->getId());
-        $auxsecond->setType('info');
-        $auxsecond->setSubType('string');
-        $auxsecond->setGeneric_type('GENERIC_INFO');
-        $auxsecond->save();
-
-        $auxsecondoff = $this->getCmd(null, 'auxsecondoff');
-        if (!is_object($auxsecondoff)) {
-            $auxsecondoff = new oklynCmd();
-        }
-        $auxsecondoff->setName(__('Aux 2 Off', __FILE__));
-        $auxsecondoff->setLogicalId('auxsecondoff');
-        $auxsecondoff->setEqLogic_id($this->getId());
-        $auxsecondoff->setGeneric_type('GENERIC_ACTION');
-        $auxsecondoff->setType('action');
-        $auxsecondoff->setSubType('other');
-        $auxsecondoff->setValue($auxsecond->getId());
-        $auxsecondoff->save();
-
-        $auxsecondon = $this->getCmd(null, 'auxsecondon');
-        if (!is_object($auxsecondon)) {
-            $auxsecondon = new oklynCmd();
-        }
-        $auxsecondon->setName(__('Aux 2 On', __FILE__));
-        $auxsecondon->setLogicalId('auxsecondon');
-        $auxsecondon->setEqLogic_id($this->getId());
-        $auxsecondon->setGeneric_type('GENERIC_ACTION');
-        $auxsecondon->setType('action');
-        $auxsecondon->setSubType('other');
-        $auxsecondon->setValue($auxsecond->getId());
-        $auxsecondon->save();
-
-        $pompe = $this->getCmd(null, 'pompe');
-        if (!is_object($pompe)) {
-            $pompe = new oklynCmd();
-        }
-        $pompe->setName(__('Pompe', __FILE__));
-        $pompe->setLogicalId('pompe');
-        $pompe->setEqLogic_id($this->getId());
-        $pompe->setType('info');
-        $pompe->setSubType('string');
-        $pompe->setGeneric_type('GENERIC_INFO');
-        $pompe->save();
-
-        $pompestatus = $this->getCmd(null, 'pompestatus');
-        if (!is_object($pompestatus)) {
-            $pompestatus = new oklynCmd();
-        }
-        $pompestatus->setName(__('Pompe status', __FILE__));
-        $pompestatus->setLogicalId('pompestatus');
-        $pompestatus->setEqLogic_id($this->getId());
-        $pompestatus->setType('info');
-        $pompestatus->setSubType('string');
-        $pompestatus->setIsHistorized(1);
-        $pompestatus->save();
-
-        $pompeoff = $this->getCmd(null, 'pompeoff');
-        if (!is_object($pompeoff)) {
-            $pompeoff = new oklynCmd();
-        }
-        $pompeoff->setName(__('Off', __FILE__));
-        $pompeoff->setLogicalId('pompeoff');
-        $pompeoff->setEqLogic_id($this->getId());
-        $pompeoff->setGeneric_type('GENERIC_ACTION');
-        $pompeoff->setType('action');
-        $pompeoff->setSubType('other');
-        $pompeoff->setValue($pompe->getId());
-        $pompeoff->save();
-
-        $pompeon = $this->getCmd(null, 'pompeon');
-        if (!is_object($pompeon)) {
-            $pompeon = new oklynCmd();
-        }
-        $pompeon->setName(__('On', __FILE__));
-        $pompeon->setLogicalId('pompeon');
-        $pompeon->setEqLogic_id($this->getId());
-        $pompeon->setGeneric_type('GENERIC_ACTION');
-        $pompeon->setType('action');
-        $pompeon->setSubType('other');
-        $pompeon->setValue($pompe->getId());
-        $pompeon->save();
-
-        $pompeauto = $this->getCmd(null, 'pompeauto');
-        if (!is_object($pompeauto)) {
-            $pompeauto = new oklynCmd();
-        }
-        $pompeauto->setName(__('Auto', __FILE__));
-        $pompeauto->setLogicalId('pompeauto');
-        $pompeauto->setEqLogic_id($this->getId());
-        $pompeauto->setGeneric_type('GENERIC_ACTION');
-        $pompeauto->setType('action');
-        $pompeauto->setSubType('other');
-        $pompeauto->setValue($pompe->getId());
-        $pompeauto->save();
-
         if ($this->getIsEnable() == 1) {
-            $this->updateOklyn();
+            $this->refreshOklyn(true);
         }
     }
 
-    /**
-     * @throws Exception
-     */
-    public function toHtml($_version = 'dashboard') {
+    /** Widget : températures, mesures avec l'état Oklyn, filtration, auxiliaires. */
+    public function toHtml($_version = 'dashboard')
+    {
         $replace = $this->preToHtml($_version);
         if (!is_array($replace)) {
             return $replace;
         }
         $version = jeedom::versionAlias($_version);
-
-        $air = $this->getCmd(null, 'air');
-        $replace['#idair#'] = is_object($air) ? $air->getId() : '';
-        $replace['#stateair#'] = is_object($air) ? $air->execCmd() : '';
-        $replace['#historyair#'] = is_object($air) && $air->getIsHistorized() === "1" ? 'history cursor' : '';
-        $dateair = $this->getCmd(null, 'dateair');
-        $replace['#datetemperature#'] = is_object($dateair) ? $dateair->execCmd() : '';
-
-        $water = $this->getCmd(null, 'water');
-        $replace['#idwater#'] = is_object($water) ? $water->getId() : '';
-        $replace['#statewater#'] = is_object($water) ? $water->execCmd() : '';
-        $replace['#historywater#'] = is_object($water) && $water->getIsHistorized() === "1" ? 'history cursor' : '';
-
-        $confpackoklyn = $this->getConfiguration('packoklyn');
-        $replace['#confpackoklyn#'] = $confpackoklyn;
-
-        $ph = $this->getCmd(null, 'ph');
-        $replace['#idph#'] = is_object($ph) ? $ph->getId() : '';
-        $replace['#stateph#'] = is_object($ph) ? $ph->execCmd() : '';
-        $replace['#historyph#'] = is_object($ph) && $ph->getIsHistorized() === "1" ? 'history cursor' : '';
-
-        $orp = $this->getCmd(null, 'orp');
-        $replace['#idorp#'] = is_object($orp) ? $orp->getId() : '';
-        $replace['#stateorp#'] = is_object($orp) ? $orp->execCmd() : '';
-        $replace['#historyorp#'] = is_object($orp) && $orp->getIsHistorized() === "1" ? 'history cursor' : '';
-
-        $salt = $this->getCmd(null, 'salt');
-        $replace['#idsalt#'] = is_object($salt) ? $salt->getId() : '';
-        $replace['#statesalt#'] = is_object($salt) ? $salt->execCmd() : '';
-        $replace['#historysalt#'] = is_object($salt) && $salt->getIsHistorized() === "1" ? 'history cursor' : '';
-
-        $pompe = $this->getCmd(null, 'pompe');
-        $replace['#pompe#'] = is_object($pompe) ? $pompe->execCmd() : '';
-        $pompeoff = $this->getCmd(null, 'pompeoff');
-        $replace['#pompeoff_id#'] = is_object($pompeoff) ? $pompeoff->getId() : '';
-        $pompeon = $this->getCmd(null, 'pompeon');
-        $replace['#pompeon_id#'] = is_object($pompeon) ? $pompeon->getId() : '';
-        $pompeauto = $this->getCmd(null, 'pompeauto');
-        $replace['#pompeauto_id#'] = is_object($pompeauto) ? $pompeauto->getId() : '';
-
-        $aux = $this->getCmd(null, 'aux');
-        $replace['#aux#'] = is_object($aux) ? $aux->execCmd() : '';
-        $auxoff = $this->getCmd(null, 'auxoff');
-        $replace['#auxoff_id#'] = is_object($auxoff) ? $auxoff->getId() : '';
-        $auxon = $this->getCmd(null, 'auxon');
-        $replace['#auxon_id#'] = is_object($auxon) ? $auxon->getId() : '';
-
-        $auxsecond = $this->getCmd(null, 'auxsecond');
-        $replace['#auxsecond#'] = is_object($auxsecond) ? $auxsecond->execCmd() : '';
-        $auxsecondoff = $this->getCmd(null, 'auxsecondoff');
-        $replace['#auxsecondoff_id#'] = is_object($auxsecondoff) ? $auxsecondoff->getId() : '';
-        $auxsecondon = $this->getCmd(null, 'auxsecondon');
-        $replace['#auxsecondon_id#'] = is_object($auxsecondon) ? $auxsecondon->getId() : '';
-
-        $confaux = $this->getConfiguration('auxiliaire');
-        $replace['#confaux#'] = $confaux;
-
-        $confauxsecond = $this->getConfiguration('auxiliairesecond');
-        $replace['#confauxsecond#'] = $confauxsecond;
-
-        if (
-            $this->getConfiguration('auxiliaire') !== 'aucun' &&
-            $this->getConfiguration('packoklyn') === 'phredox' &&
-            $this->getConfiguration('auxiliairesecond') === 'aucun'
-        ){
-            $html = $this->postToHtml($_version, template_replace($replace, getTemplate('core', $version, 'phredox', 'oklyn')));
-        } else {
-            $html = $this->postToHtml($_version, template_replace($replace, getTemplate('core', $version, 'oklyn', 'oklyn')));
+        $data = [
+            'info' => [],
+            'actions' => [],
+            'measures' => ['ph' => $this->hasMeasure('ph'), 'orp' => $this->hasMeasure('orp'), 'salt' => $this->hasMeasure('salt')],
+            'aux' => [],
+            'mobile' => $version == 'mobile'
+        ];
+        foreach ($this->getCmd('info') as $cmd) {
+            $data['info'][$cmd->getLogicalId()] = ['id' => intval($cmd->getId()), 'value' => $cmd->execCmd(), 'history' => $cmd->getIsHistorized() == 1];
         }
-
-        cache::set('widgetHtml' . $_version . $this->getId(), $html);
-        return $html;
+        foreach (['aux' => 'auxiliaire', 'aux2' => 'auxiliairesecond'] as $aux => $config) {
+            if ($this->hasAux($aux)) {
+                $data['aux'][$aux] = ['type' => $this->getConfiguration($config), 'name' => (string) $this->getCache($aux . 'name', '')];
+            }
+        }
+        // Boutons seulement pour un utilisateur autorisé à exécuter
+        if ($this->hasRight('x')) {
+            foreach (['pompeon', 'pompeoff', 'pompeauto', 'auxon', 'auxoff', 'auxsecondon', 'auxsecondoff'] as $logicalId) {
+                $cmd = $this->getCmd('action', $logicalId);
+                if (is_object($cmd)) {
+                    $data['actions'][$logicalId] = intval($cmd->getId());
+                }
+            }
+        }
+        $id = 'oklynW' . $this->getId() . '_' . mt_rand();
+        $replace['#cmd#'] = '<div class="okw" id="' . $id . '"></div><script>' . file_get_contents(__DIR__ . '/../../desktop/js/widget.js')
+            . "\noklynWidget.init(" . json_encode($id) . ', ' . json_encode($data, JSON_HEX_TAG | JSON_HEX_AMP) . ')</script>';
+        $replace['#eqLogic_class#'] = 'eqLogic_layout_default';
+        return $this->postToHtml($_version, template_replace($replace, getTemplate('core', $version, 'eqLogic')));
     }
 }
 
 class oklynCmd extends cmd {
     public static $_widgetPossibility = ['custom' => false];
 
+    /** Ordres : [libellé, fonction de l'API, paramètres] */
+    const ORDERS = [
+        'pompeon' => ['filtration en marche forcée', 'setPump', ['on']],
+        'pompeoff' => ['filtration à l\'arrêt forcé', 'setPump', ['off']],
+        'pompeauto' => ['filtration en automatique', 'setPump', ['auto']],
+        'auxon' => ['allumage de l\'auxiliaire', 'setAux', ['aux', 'on']],
+        'auxoff' => ['arrêt de l\'auxiliaire', 'setAux', ['aux', 'off']],
+        'auxsecondon' => ['allumage de l\'auxiliaire 2', 'setAux', ['aux2', 'on']],
+        'auxsecondoff' => ['arrêt de l\'auxiliaire 2', 'setAux', ['aux2', 'off']],
+    ];
+
     /**
      * @throws Exception
      */
     public function execute($_options = []): void
     {
-        $api = new oklynApi(config::byKey('apicle','oklyn'));
-
-        if ($this->getLogicalId() == 'pompeoff') {
-            $putpompeoff = $api->putPompe('off');
-            log::add('oklyn','debug','Lancement de l\'action pompe Off');
-            $this->getEqLogic()->checkAndUpdateCmd('pompeoff', $putpompeoff);
+        $logicalId = $this->getLogicalId();
+        if ($logicalId == 'refresh') {
+            $this->getEqLogic()->refreshOklyn(true);
+            return;
         }
-        if ($this->getLogicalId() == 'pompeon') {
-            $putpompeon = $api->putPompe('on');
-            log::add('oklyn','debug','Lancement de l\'action pompe On');
-            $this->getEqLogic()->checkAndUpdateCmd('pompeon', $putpompeon);
+        if (!isset(self::ORDERS[$logicalId])) {
+            return;
         }
-        if ($this->getLogicalId() == 'pompeauto') {
-            $putpompeauto = $api->putPompe('auto');
-            log::add('oklyn','debug','Lancement de l\'action pompe Auto');
-            $this->getEqLogic()->checkAndUpdateCmd('pompeauto', $putpompeauto);
-        }
-        if ($this->getLogicalId() == 'auxoff') {
-            $putauxoff = $api->putAux('aux','off');
-            $errorapi = json_decode($putauxoff);
-            if ($errorapi->{'error'}){
-                throw new Exception(__('L\'arret de l\'auxilaire n\'a pas pu se faire : '.$errorapi->{'formatted_error'}, __FILE__));
-            }else{
-                log::add('oklyn','debug','Lancement de l\'action auxilaire Off');
-                $this->getEqLogic()->checkAndUpdateCmd('auxoff', $putauxoff);
-            }
-        }
-        if ($this->getLogicalId() == 'auxon') {
-            $putauxon = $api->putAux('aux','on');
-            $errorapi = json_decode($putauxon);
-            if ($errorapi->{'error'}){
-                throw new Exception(__('Le lancement de l\'auxilaire n\'a pas pu se faire : '.$errorapi->{'formatted_error'}, __FILE__));
-            }else{
-                log::add('oklyn','debug','Lancement de l\'action auxilaire On');
-                $this->getEqLogic()->checkAndUpdateCmd('auxon', $putauxon);
-            }
-        }
-        if ($this->getLogicalId() == 'auxsecondoff') {
-            $putauxsecondoff = $api->putAux('aux2','off');
-            $errorapi = json_decode($putauxsecondoff);
-            if ($errorapi->{'error'}){
-                throw new Exception(__('L\'arret de l\'auxilaire 2 n\'a pas pu se faire : '.$errorapi->{'formatted_error'}, __FILE__));
-            }else{
-                log::add('oklyn','debug','Lancement de l\'action auxilaire Off 2');
-                $this->getEqLogic()->checkAndUpdateCmd('auxsecondoff', $putauxsecondoff);
-            }
-        }
-        if ($this->getLogicalId() == 'auxsecondon') {
-            $putauxsecondon = $api->putAux('aux2','on');
-            $errorapi = json_decode($putauxsecondon);
-            if ($errorapi->{'error'}){
-                throw new Exception(__('Le lancement de l\'auxilaire 2 n\'a pas pu se faire : '.$errorapi->{'formatted_error'}, __FILE__));
-            }else{
-                log::add('oklyn','debug','Lancement de l\'action auxilaire On 2');
-                $this->getEqLogic()->checkAndUpdateCmd('auxsecondon', $putauxsecondon);
-            }
-        }
-        $this->getEqLogic()->updateOklyn();
+        list($label, $method, $args) = self::ORDERS[$logicalId];
+        $this->getEqLogic()->order($label, function (oklynApi $api) use ($method, $args) {
+            $api->$method(...$args);
+        });
     }
 }
-
-

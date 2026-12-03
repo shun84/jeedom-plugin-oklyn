@@ -18,61 +18,38 @@
 
 require_once dirname(__FILE__) . '/../../../core/php/core.inc.php';
 
+
 function oklyn_install() {
 
 }
 
 function oklyn_update() {
+    // Clé API : réenregistrée pour être chiffrée (une clé déjà chiffrée est relue en clair puis rechiffrée)
+    $key = config::byKey('apicle', 'oklyn');
+    if ($key != '') {
+        config::save('apicle', $key, 'oklyn');
+    }
     foreach (oklyn::byType('oklyn') as $oklyn){
         if($oklyn->getConfiguration('auxiliairesecond') == ''){
             $oklyn->setConfiguration('auxiliairesecond', 'aucun');
         }
-
-        if (is_object($oklyn->getCmd(null, 'datewater'))){
-            $oklyn->getCmd(null, 'datewater')->remove();
+        // Anciennes commandes d'avant 2024. « pompestatus » n'est plus supprimée : elle l'était
+        // à chaque mise à jour puis recréée, ce qui effaçait son historique.
+        foreach (['datewater', 'saltstatus', 'saltdate', 'orpstatus', 'orpdate', 'phstatus', 'phdate', 'auxstatus', 'auxsecondstatus'] as $logicalId) {
+            $cmd = $oklyn->getCmd(null, $logicalId);
+            if (is_object($cmd)) {
+                $cmd->remove();
+            }
         }
-
-        if (is_object($oklyn->getCmd(null, 'pompestatus'))){
-            $oklyn->getCmd(null, 'pompestatus')->remove();
+        try {
+            $oklyn->setChanged(true);
+            $oklyn->save();
+        } catch (Throwable $e) {
+            log::add('oklyn', 'error', $oklyn->getHumanName() . ' : ' . $e->getMessage());
         }
-
-        if (is_object($oklyn->getCmd(null, 'saltstatus'))){
-            $oklyn->getCmd(null, 'saltstatus')->remove();
-        }
-
-        if (is_object($oklyn->getCmd(null, 'saltdate'))){
-            $oklyn->getCmd(null, 'saltdate')->remove();
-        }
-
-        if (is_object($oklyn->getCmd(null, 'orpstatus'))){
-            $oklyn->getCmd(null, 'orpstatus')->remove();
-        }
-
-        if (is_object($oklyn->getCmd(null, 'orpdate'))){
-            $oklyn->getCmd(null, 'orpdate')->remove();
-        }
-
-        if (is_object($oklyn->getCmd(null, 'phstatus'))){
-            $oklyn->getCmd(null, 'phstatus')->remove();
-        }
-
-        if (is_object($oklyn->getCmd(null, 'phdate'))){
-            $oklyn->getCmd(null, 'phdate')->remove();
-        }
-
-        if (is_object($oklyn->getCmd(null, 'auxstatus'))){
-            $oklyn->getCmd(null, 'auxstatus')->remove();
-        }
-
-        if (is_object($oklyn->getCmd(null, 'auxsecondstatus'))){
-            $oklyn->getCmd(null, 'auxsecondstatus')->remove();
-        }
-
-        $oklyn->save();
     }
 }
 
 function oklyn_remove() {
-    
-}
 
+}

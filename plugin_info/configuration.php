@@ -25,7 +25,7 @@ if (!isConnect()) {
 <form class="form-inline center">
     <div class="form-group">
         <label for="apicle">{{Api cle}}</label>
-        <input style="width: 300px" class="configKey form-control" id="apicle" data-l1key="apicle"/>
+        <input type="password" autocomplete="off" style="width: 300px" class="configKey form-control" id="apicle" data-l1key="apicle"/>
     </div>
 </form>
 

@@ -4,6 +4,16 @@
 >
 >Pour rappel s'il n'y a pas d'information sur la mise à jour, c'est que celle-ci concerne uniquement de la mise à jour de documentation, de traduction ou de texte.
 
+# 03/12/2026
+- Nouveau widget (PC et mobile) : filtration (état, mode, boutons Auto / Marche / Arrêt), températures de l'eau et de l'air, pH, redox et sel colorés selon l'**état donné par Oklyn**, auxiliaires avec leur nom de l'application Oklyn
+- Nouvelles commandes **État Ph**, **État Orp**, **État Sel** (Normal, Attention, Danger), utilisables dans les scénarios, et **Connecté**
+- Correction : la commande **Pompe status** était supprimée puis recréée à chaque mise à jour du plugin, ce qui effaçait son historique
+- Correction : la date de mesure était affichée en heure UTC au lieu de l'heure locale
+- Une API Oklyn injoignable ne remplace plus les valeurs par du vide ; un ordre refusé par Oklyn (pompe ou auxiliaire) est signalé en erreur
+- Moins d'appels à l'API Oklyn : 2 à 3 par minute au lieu de 4, et seules les mesures du pack choisi sont lues (environ 2 000 appels par jour au lieu de 6 300)
+- La clé API est chiffrée dans la base Jeedom et masquée dans la configuration
+- Les commandes renommées gardent leur nom ; les commandes des auxiliaires ne sont créées que si l'auxiliaire est utilisé
+
 # 13/08/2024
 - Version **4.4** minimum
 - Mise en place du **Full JS**
